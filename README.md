@@ -1,4 +1,4 @@
-# Chapter 7: Proactive and Event-Driven Agents
+# Chapter 7: Privacy-Preserving Actuation in Regulated Environments
 
 Companion code for *Building Safe Agentic AI for Enterprise Systems* by Mohit Aggarwal.
 
@@ -28,9 +28,10 @@ The source spreadsheet inputs can contain addresses and other personally identif
 
 - Git
 - [uv](https://docs.astral.sh/uv/)
-- Python 3.9 or later, matching the repository's current project requirement
+- Python 3.11 or later
 - A Google Gemini API key for the conversational staffing assistant
 - A Geocodio API key for address geocoding during ETL
+- A local 32-byte hex secret (`SYNC_HMAC_KEY`) for keyed HMAC-SHA256 surrogate hashing
 - Optional: an Opik API key for tracing
 
 The application uses SQLite locally. Docker is not required for the standard dashboard path.
@@ -48,10 +49,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ```bash
 git clone https://github.com/the-write-path-code/ch07-proactive-event-driven-agents.git
 cd ch07-proactive-event-driven-agents
-uv sync
+uv sync --dev
 ```
 
-The repository currently does not include a committed `uv.lock`. `uv sync` resolves dependencies from `pyproject.toml`. Before public book release, generate and commit `uv.lock` so readers can reproduce the tested dependency set.
+`uv sync --dev` installs the pinned dependency set from `uv.lock` along with `pytest` for running the privacy and concurrency test suite.
 
 ### 3. Create local configuration
 
@@ -59,11 +60,18 @@ The repository currently does not include a committed `uv.lock`. `uv sync` resol
 cp .env.example .env
 ```
 
-Set the required credentials:
+Generate a local 32-byte random secret for `SYNC_HMAC_KEY`:
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Set the required credentials in `.env`:
 
 ```dotenv
 GOOGLE_API_KEY=your-google-ai-studio-key
 GEOCODIO_API_KEY=your-geocodio-key
+SYNC_HMAC_KEY=paste-generated-64-char-hex-secret
 ```
 
 Optional tracing settings:
@@ -89,6 +97,7 @@ Streamlit opens the dashboard at the local URL printed in the terminal, normally
 | --- | --- | --- |
 | `GOOGLE_API_KEY` | Yes for the assistant | Google Gemini credential used for the agent-facing conversation layer |
 | `GEOCODIO_API_KEY` | Yes for address geocoding | Geocodes source addresses during ETL before location data is minimized |
+| `SYNC_HMAC_KEY` | Yes for ETL sync | Secret key for keyed HMAC-SHA256 surrogate hashes (`_match_hash`) and isolated H3 cache keys (`data/etl_geocode_cache.db`); fails closed if unset |
 | `OPIK_API_KEY` | No | Enables optional Opik tracing |
 | `OPIK_PROJECT_NAME` | No | Names the Opik project used for traces |
 
@@ -194,7 +203,7 @@ Run the test suite before changing the ETL pipeline, H3 resolution, retention ru
 The `workflow/` directory contains interactive HTML diagrams alongside companion markdown documentation (`Figure 7-1.md`, `architecture_workflows.md`) detailing the privacy-preserving ETL pipeline, data sync lifecycle, agent tool routing, map side-channel event loop, and Opik telemetry audit trail explored in Chapter 7:
 
 - [`01_privacy_etl_pipeline.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/01_privacy_etl_pipeline.html) shows Figure 7.1 privacy-preserving ETL ingestion pipeline, address geocoding, Uber H3 Resolution 8 spatial indexing, raw coordinate purging, and secure SQLite persistence.
-- [`02_data_sync_lifecycle.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/02_data_sync_lifecycle.html) shows the complete 4-stage data synchronization lifecycle across schema validation, change detection with SHA-256 surrogate keys, geocoding cache, and SQL capacity view rebuilds.
+- [`02_data_sync_lifecycle.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/02_data_sync_lifecycle.html) shows the complete 4-stage data synchronization lifecycle across schema validation, change detection with keyed HMAC-SHA256 surrogate keys, geocoding cache, and SQL capacity view rebuilds.
 - [`03_agent_orchestration_flow.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/03_agent_orchestration_flow.html) shows Google ADK agent tool routing, deterministic `AGENT_CONTEXT` side-channel writes, H3 grid distance evaluation, and decoupling map rendering from LLM hallucinations.
 - [`04_map_rendering_event_loop.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/04_map_rendering_event_loop.html) shows the privacy map rendering and bi-directional event loop with Folium hexagonal overlays, capacity heatmaps, distance-sorted tabular summaries, and click override state updates.
 - [`05_telemetry_audit_trail.html`](https://the-write-path-code.github.io/ch07-proactive-event-driven-agents/workflow/05_telemetry_audit_trail.html) shows the distributed tracing and logging architecture with Opik span instrumentation, Loguru dual-tier logging, durable UUID request correlation, and audit compliance controls.
@@ -206,10 +215,10 @@ The design documents and companion markdown files in `workflow/` remain the auth
 ## Safety and Operational Limits
 
 - H3 cells reduce precision but remain sensitive location data when combined with other records or external sources.
-- Source spreadsheets and the geocoding cache can contain raw addresses. Keep them outside version control and restrict access to them.
+- Source spreadsheets contain raw addresses, while `data/etl_geocode_cache.db` isolates HMAC-keyed address digests mapped only to Resolution 8 H3 cells outside `staffing_engine_secure.db`. Keep `data/`, `.env`, and `SYNC_HMAC_KEY` outside version control and restrict access to them.
 - The model must not generate SQL or gain direct database access. Enforce the database boundary through registered tools.
 - Tool return values and traces require the same privacy review as API responses. A field that is safe in a local SQLite table may not be safe in a model context or third-party tracing service.
-- The current map context is application state. If the system accepts overlapping requests, replace shared module-level state with request-scoped storage and test the concurrency behavior.
+- `AGENT_CONTEXT` uses a request-scoped `ContextVar` to isolate concurrent async tasks and worker threads inside a single Python process. Multi-worker or multi-container cloud deployments still require externalized request-scoped storage (covered in Chapter 10).
 - This repository demonstrates data minimization and tool boundaries. It does not certify HIPAA compliance or replace legal, security, or organizational controls.
 
 ## Troubleshooting
@@ -219,13 +228,13 @@ The design documents and companion markdown files in `workflow/` remain the auth
 Synchronize dependencies, then start Streamlit from the repository root:
 
 ```bash
-uv sync
+uv sync --dev
 uv run streamlit run src/app.py
 ```
 
-### Geocoding fails
+### Geocoding or ETL sync fails
 
-Confirm that `GEOCODIO_API_KEY` is set and that the source inputs contain the fields the ETL process expects. Do not log full addresses while debugging. Use synthetic data or redacted identifiers in error reports.
+Confirm that `SYNC_HMAC_KEY` and `GEOCODIO_API_KEY` are set in `.env` and that the source inputs contain the fields the ETL process expects (`etl/sync.py` fails closed if `SYNC_HMAC_KEY` is missing). Do not log full addresses while debugging. Use synthetic data or redacted identifiers in error reports.
 
 ### The assistant cannot answer a staffing request
 

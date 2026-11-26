@@ -17,6 +17,7 @@ Privacy:  The secure DB has no Lat/Lng.  Only H3 indexes are used.
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import math
 import sqlite3
 import uuid
@@ -70,8 +71,18 @@ class StaffFilterInput(BaseModel):
 #  DETERMINISTIC PYTHON TOOLS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# Global side-channel to let tools export UI context
-AGENT_CONTEXT: dict = {}
+# Request-scoped side-channel to let tools export UI context without cross-request bleed
+AGENT_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
+    "agent_context", default=None
+)
+
+
+def _get_agent_context() -> dict[str, Any]:
+    ctx = AGENT_CONTEXT.get()
+    if ctx is None:
+        ctx = {}
+        AGENT_CONTEXT.set(ctx)
+    return ctx
 
 @track(ignore_arguments=["client_name"])
 def lookup_client(client_name: str) -> dict:
@@ -215,7 +226,7 @@ def find_nearby_staff(
             "staff": matches,
         }
         logger.info(f"find_nearby_staff found {len(matches)} staff within {radius_miles} miles of Client_ID={c_id}")
-        AGENT_CONTEXT["map_update"] = {
+        _get_agent_context()["map_update"] = {
             "client_name": f"{c_first} {c_last}",
             "radius": radius_miles,
             "staff_ids": [s["staff_id"] for s in matches]
@@ -280,8 +291,9 @@ def filter_staff_by_hours(
                 "available_hours": round(row[5], 1) if row[5] else None,
             })
 
-        if "map_update" in AGENT_CONTEXT:
-            AGENT_CONTEXT["map_update"]["staff_ids"] = [s["staff_id"] for s in results]
+        ctx = _get_agent_context()
+        if "map_update" in ctx:
+            ctx["map_update"]["staff_ids"] = [s["staff_id"] for s in results]
 
         logger.info(f"filter_staff_by_hours retained {len(results)}/{len(staff_ids)} staff members")
         return {
@@ -494,33 +506,38 @@ async def _ask_async(
     user_id: str = "don_user",
     session_id: str = "default",
 ) -> dict[str, Any]:
-    runner = _get_runner()
-    await _ensure_session(runner, user_id, session_id)
+    ctx: dict[str, Any] = {}
+    token = AGENT_CONTEXT.set(ctx)
+    try:
+        runner = _get_runner()
+        await _ensure_session(runner, user_id, session_id)
 
-    message = types.Content(
-        role="user",
-        parts=[types.Part.from_text(text=question)],
-    )
+        message = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=question)],
+        )
 
-    final_answer = ""
-    logger.info(f"Running agent async loop for user_id={user_id}, session_id={session_id}")
-    async for event in runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=message,
-    ):
-        if event.is_final_response():
-            if event.content and event.content.parts:
-                final_answer = "\n".join(
-                    p.text for p in event.content.parts if p.text
-                )
+        final_answer = ""
+        logger.info(f"Running agent async loop for user_id={user_id}, session_id={session_id}")
+        async for event in runner.run_async(
+            user_id=user_id,
+            session_id=session_id,
+            new_message=message,
+        ):
+            if event.is_final_response():
+                if event.content and event.content.parts:
+                    final_answer = "\n".join(
+                        p.text for p in event.content.parts if p.text
+                    )
 
-    return {
-        "answer": final_answer or "I wasn't able to find an answer.",
-        "success": True,
-        "error": "",
-        "context": dict(AGENT_CONTEXT),
-    }
+        return {
+            "answer": final_answer or "I wasn't able to find an answer.",
+            "success": True,
+            "error": "",
+            "context": dict(ctx),
+        }
+    finally:
+        AGENT_CONTEXT.reset(token)
 
 
 @track(ignore_arguments=["question"], capture_output=False)
@@ -541,9 +558,6 @@ def ask_agent(
         dict with "answer" (str), "success" (bool), "error" (str).
     """
     try:
-        global AGENT_CONTEXT
-        AGENT_CONTEXT.clear()
-
         logger.info(f"Starting synchronous agent invocation for session_id={session_id}")
 
         try:
